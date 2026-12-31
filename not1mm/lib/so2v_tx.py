@@ -127,6 +127,20 @@ class So2vTxArbiter:
         # before TX may move.
         self.last_keyed = self.clock()
 
+    def cancel_cq(self) -> bool:
+        """Drop the auto-CQ: queued CQs go, and a CQ on the air is aborted.
+        A message the operator sent is never cut off. True if a CQ was
+        aborted mid-air (the radio then needs the short abort quiet time)."""
+        self.queue = deque(item for item in self.queue if item[2] != "cq")
+        current = self.current
+        if current is None or current.kind != "cq":
+            return False
+        logger.debug("SO2V: auto-CQ on trx %d cancelled", current.trx)
+        self.stopcw()
+        self.current = None
+        self.abort_until = self.clock() + STOP_TIMEOUT_S
+        return True
+
     # ---- sending ----
 
     def send(self, trx: int, text: str, kind: str = "manual") -> None:

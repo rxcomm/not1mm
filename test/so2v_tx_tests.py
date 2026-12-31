@@ -267,3 +267,36 @@ def test_quiet_seconds_scales_with_speed(wpm, expected):
     from not1mm.lib.so2v_tx import quiet_seconds
 
     assert quiet_seconds(wpm) == pytest.approx(expected)
+
+
+# ---- changing radios stops auto-CQ at once ----
+
+
+def test_cancel_cq_aborts_cq_on_air(radio, arb):
+    arb.send(0, "CQ TEST", "cq")
+    radio.transmitting = True
+    radio.advance(0.2, arb)
+    radio.log.clear()
+    assert arb.cancel_cq() is True
+    assert radio.log == ["stop"]
+    assert arb.current is None and arb.in_progress(), "settles before TX may move"
+    radio.transmitting = False
+    arb.set_focus(1)
+    radio.advance(0.2 + 0.15 + 0.1, arb)
+    assert radio.log == ["stop", "FT1"], "TX free for the other radio right away"
+
+
+def test_cancel_cq_never_cuts_off_an_operator_message(radio, arb):
+    arb.send(0, "5NN 123")
+    radio.transmitting = True
+    radio.advance(0.2, arb)
+    radio.log.clear()
+    assert arb.cancel_cq() is False
+    assert radio.log == []
+
+
+def test_cancel_cq_drops_queued_cqs_only(radio, arb):
+    arb.send(1, "K0RX")  # needs a TX move: queued
+    arb.send(0, "CQ", "cq")
+    arb.cancel_cq()
+    assert [item[2] for item in arb.queue] == ["manual"]

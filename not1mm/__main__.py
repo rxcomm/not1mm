@@ -3925,6 +3925,8 @@ class MainWindow(QtWidgets.QMainWindow):
         setting the VFO, or the run radio gets QSY'd onto the spot."""
         spot = msg.get("spot", "")
         target = self.so2v_role_trx(spot == "CQ")
+        if target != self.tci_active_trx:
+            self.so2v_stop_auto_cq()
         if self.so2v_tx_in_progress():
             # The click waits, with its swap, until the transmission ends.
             self.so2v_defer(target, lambda: self.tune_so2v(msg))
@@ -4322,10 +4324,22 @@ class MainWindow(QtWidgets.QMainWindow):
             logger.debug("SO2V: pending swap cancelled")
             return
         target = 1 - self.tci_active_trx
+        self.so2v_stop_auto_cq()
         if self.so2v_tx_in_progress():
             self.so2v_defer(target)
             return
         self.so2v_switch_to(target)
+
+    def so2v_stop_auto_cq(self) -> None:
+        """Changing radios ends auto-CQ at once: the loop stops, and a CQ on
+        the air is cut off so the switch happens right away. An exchange or
+        other message you sent yourself still finishes. Shift+F1 restarts."""
+        aborted = self.tx_arbiter.cancel_cq() if self.tx_arbiter is not None else False
+        if self.auto_cq or aborted:
+            logger.info("SO2V: radio change, auto-CQ stopped%s", " (CQ aborted)" if aborted else "")
+        self.auto_cq = False
+        self.leftdot.hide()
+        self.cwprogressBar.hide()
 
     def swap_tci_radio(self, new_trx: int) -> None:
         """Make the other radio and its entry row active."""

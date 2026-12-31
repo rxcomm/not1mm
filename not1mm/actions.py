@@ -140,6 +140,8 @@ def JUMP_TO_CQ(self) -> None:
         # Swap to the run radio first, or the S&P radio is what gets moved.
         # The run radio's half-entered QSO is kept.
         run_trx = self.so2v_role_trx(True)
+        if run_trx != self.tci_active_trx:
+            self.so2v_stop_auto_cq()
         if self.so2v_tx_in_progress():
             self.so2v_defer(run_trx, lambda: JUMP_TO_CQ(self))
             return
