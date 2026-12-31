@@ -4295,8 +4295,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 }
             )
         self.restore_entry_buffer(self.radio_buffers.pop(new_trx, None))
+        self.so2v_sync_esm_focus()
         if self.vfo_window:
             self.vfo_window.msg_from_main({"cmd": "SET_TCI_TRX", "trx": new_trx})
+
+    def so2v_sync_esm_focus(self) -> None:
+        """Tell ESM which field the cursor is in, now that the rows are rebound.
+
+        ESM learns the focused field from QApplication.focusObjectChanged and
+        only recognises fields of the active row. A mouse click into the other
+        row gives that field focus *before* the click swaps radios, so ESM
+        records "no field"; once the swap makes the row active, focus does not
+        change again and ESM is never told. Enter then sends nothing. Re-notify
+        here so a click and \\ leave ESM in the same state. self.focusWidget()
+        rather than QApplication's: the window may not be active yet when a
+        click from another application swaps radios.
+        """
+        focused = self.focusWidget()
+        if focused in self.inputs_dict:
+            self.on_focus_changed(focused)
 
     def capture_entry_buffer(self) -> dict:
         """What a row's QSO owns beyond the text in its own fields."""
