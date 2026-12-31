@@ -59,6 +59,7 @@ class Preferences:
         "usetci": False,
         "tci_trx": 0,
         "tci_so2v": False,
+        "so2v_run_trx": 0,
         "tci_tx_select_port": 5001,
         "tci_audio_stereo": False,
         "tci_stereo_pan_run": 15,

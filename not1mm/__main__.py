@@ -181,7 +181,10 @@ class MainWindow(QtWidgets.QMainWindow):
     radio_buffers: dict = {}
     tx_select = None
     tx_arbiter = None
-    so2v_pending_swap = None  # Run/S&P target waiting for TX to go idle
+    so2v_pending_swap = None  # trx to switch to once TX goes idle
+    so2v_pending_role_swap = False  # Run/S&P role swap waiting for TX idle
+    so2v_run_trx = 0  # which radio is the Run radio; the other is S&P
+    so2v_last_focus = None  # last focused field of the active row
     so2v_pending_config_swap = False  # Ctrl-^ waiting for TX to go idle
     so2v_deferred: list = []
     so2v_send_kind = "manual"
@@ -1295,6 +1298,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_focus_changed(self, focused_widget: QtWidgets.QWidget):
         """Called when text entry focus has changed."""
+        if focused_widget in self.inputs_dict:
+            # Where the cursor was in the active row, for a click whose swap
+            # has to wait for TX to finish (so2v_row_clicked).
+            self.so2v_last_focus = focused_widget
         if self.use_esm and hasattr(self.contest, "process_esm"):
             self.contest.process_esm(self, new_focused_widget=focused_widget)
 
@@ -3867,7 +3874,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 time.sleep(0.2)
 
     def set_running(self, run: bool) -> None:
-        """Set Run/S&P. Avoid re-reading all state when nothing changed."""
+        """Set Run/S&P. Avoid re-reading all state when nothing changed.
+
+        With SO2V this sets the *role* of the radio you are on: making it Run
+        makes the other radio S&P (Ctrl+R, the Run/S&P buttons, {RUN} and
+        {SANDP}). Moving between radios is swap_radio / so2v_switch_to.
+        """
+        if self.so2v_active():
+            if run != self.pref.get("run_state", False):
+                self.so2v_swap_roles()
+            return
         if run != self.pref["run_state"]:
             if run:
                 self.radioButton_run.setChecked(True)
@@ -3893,18 +3909,13 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         was_running = self.pref.get("run_state", False)
         wants_run = self.radioButton_run.isChecked()
-        if self.so2v_active() and wants_run != was_running and self.so2v_tx_in_progress():
-            # Swap after the current transmission, never during it. Put the
-            # buttons back; so2v_tick() performs the swap once TX is idle.
-            if was_running:
-                self.radioButton_run.setChecked(True)
-            else:
-                self.radioButton_sp.setChecked(True)
-            self.so2v_defer(wants_run)
+        if self.so2v_active():
+            # The buttons set this radio's role; so2v_swap_roles puts them
+            # back if the swap has to wait for TX to go idle.
+            if wants_run != was_running:
+                self.so2v_swap_roles()
             return
         self.pref["run_state"] = wants_run
-        if self.so2v_active() and self.pref["run_state"] != was_running:
-            self.swap_tci_radio(0 if self.pref["run_state"] else 1)
         Preferences.save()
         self.read_macros()
         self.check_esm()
@@ -3913,11 +3924,12 @@ class MainWindow(QtWidgets.QMainWindow):
         """Bandmap click with SO2V on. Swap to the right radio *before*
         setting the VFO, or the run radio gets QSY'd onto the spot."""
         spot = msg.get("spot", "")
+        target = self.so2v_role_trx(spot == "CQ")
         if self.so2v_tx_in_progress():
             # The click waits, with its swap, until the transmission ends.
-            self.so2v_defer(spot == "CQ", lambda: self.tune_so2v(msg))
+            self.so2v_defer(target, lambda: self.tune_so2v(msg))
             return
-        self.set_running(spot == "CQ")
+        self.so2v_switch_to(target)
         if spot != "CQ":
             # A new spot replaces whatever was half-entered on the S&P radio.
             # Jumping back to the CQ frequency keeps the run radio's QSO.
@@ -3964,8 +3976,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.pref.get("tci_audio_stereo", False):
             run_pan = int(self.pref.get("tci_stereo_pan_run", 15))
             sp_pan = int(self.pref.get("tci_stereo_pan_sp", 85))
-            sent = self.rig_control.set_rx_audio(0, run_pan, False)
-            self.rig_control.set_rx_audio(1, sp_pan, False)
+            run_trx = self.so2v_run_trx
+            sent = self.rig_control.set_rx_audio(run_trx, run_pan, False)
+            self.rig_control.set_rx_audio(1 - run_trx, sp_pan, False)
             logger.info("SO2V audio: stereo (run pan %d, S&P pan %d)", run_pan, sp_pan)
         else:
             active = self.tci_active_trx
@@ -4002,11 +4015,81 @@ class MainWindow(QtWidgets.QMainWindow):
             return override / 1000
         return quiet_seconds(self.cw_speed.value())
 
-    def so2v_defer(self, run: bool, action=None) -> None:
-        """Hold a swap (and optionally what follows it) until TX is idle."""
-        self.so2v_pending_swap = bool(run)
+    def so2v_role_trx(self, run: bool) -> int:
+        """The radio that currently holds the Run (True) or S&P (False) role."""
+        return self.so2v_run_trx if run else 1 - self.so2v_run_trx
+
+    def so2v_defer(self, trx: int, action=None) -> None:
+        """Hold a switch to trx (and optionally what follows it) until TX is idle."""
+        self.so2v_pending_swap = int(trx)
         self.so2v_deferred = [action] if action else []
-        logger.debug("SO2V: swap to %s deferred until TX idle", "Run" if run else "S&P")
+        logger.debug("SO2V: switch to trx %d deferred until TX idle", trx)
+
+    def so2v_switch_to(self, trx: int) -> None:
+        """Make radio `trx` the one you are working, keeping both roles.
+        Run/S&P shown on the buttons follows the radio's role."""
+        if trx != self.tci_active_trx:
+            self.swap_tci_radio(trx)
+        self.so2v_sync_role_state()
+
+    def so2v_sync_role_state(self) -> None:
+        """run_state (macros, ESM, IsRunQSO, buttons) = role of the active radio."""
+        run = self.tci_active_trx == self.so2v_run_trx
+        changed = run != self.pref.get("run_state", False)
+        self.pref["run_state"] = run
+        self.pref["so2v_run_trx"] = self.so2v_run_trx
+        for button in (self.radioButton_run, self.radioButton_sp):
+            button.blockSignals(True)
+        (self.radioButton_run if run else self.radioButton_sp).setChecked(True)
+        for button in (self.radioButton_run, self.radioButton_sp):
+            button.blockSignals(False)
+        Preferences.save()
+        if changed:
+            self.read_macros()
+        self.check_esm()
+        self.update_radio_indicators()
+
+    def so2v_swap_roles(self) -> None:
+        """Run/S&P buttons, Ctrl+R: the two radios trade roles. Frequencies
+        and the radio you are on stay put; auto-CQ, Ctrl+Q and stereo audio
+        follow the Run role to the other radio. Waits for TX to go idle;
+        pressed again while waiting, it cancels."""
+        if not self.so2v_active():
+            return
+        if self.so2v_tx_in_progress():
+            self.so2v_pending_role_swap = not self.so2v_pending_role_swap
+            self.so2v_sync_role_state()  # put the buttons back for now
+            logger.debug(
+                "SO2V: role swap %s until TX idle",
+                "deferred" if self.so2v_pending_role_swap else "cancelled",
+            )
+            return
+        self.so2v_pending_role_swap = False
+        self.so2v_run_trx = 1 - self.so2v_run_trx
+        self.so2v_sync_role_state()
+        if self.pref.get("tci_audio_stereo", False):
+            self.apply_so2v_audio()  # Run stays in the left ear
+        cat = getattr(self.rig_control, "cat", None)
+        run_vfo = cat.client.get_trx("vfo", self.so2v_run_trx) if cat else ""
+        if run_vfo.isnumeric():
+            self.so2v_mark_cq(run_vfo)
+        logger.info("SO2V: roles swapped, Run is now trx %d", self.so2v_run_trx)
+
+    def so2v_mark_cq(self, run_vfo: str) -> None:
+        """Ctrl+Q and the bandmap's CQ marker follow the run frequency."""
+        if run_vfo == self.cq_freq:
+            return
+        if self.bandmap_window:
+            cat = self.rig_control.cat
+            self.bandmap_window.msg_from_main(
+                {
+                    "cmd": "MARKDX",
+                    "dx": "CQ",
+                    "freq": float(int(run_vfo) / 1000),
+                    "comment": f"CQ {cat.client.get_trx('mode', self.so2v_run_trx)} MARKED",
+                }
+            )
+        self.cq_freq = run_vfo
 
     def so2v_tick(self) -> None:
         """Timer-driven: runs the TX arbiter, deferred swaps and auto-CQ."""
@@ -4018,12 +4101,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.so2v_pending_config_swap = False
             self.swap_radio_config()
             return
+        if self.so2v_pending_role_swap and not self.so2v_tx_in_progress():
+            self.so2v_swap_roles()
+            return
         if self.so2v_pending_swap is not None and not self.so2v_tx_in_progress():
             target = self.so2v_pending_swap
             actions = self.so2v_deferred
             self.so2v_pending_swap = None
             self.so2v_deferred = []
-            self.set_running(target)
+            self.so2v_switch_to(target)
             for action in actions:
                 action()
             return
@@ -4031,6 +4117,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.auto_cq
             and self.so2v_pending_swap is None
             and not self.so2v_pending_config_swap
+            and not self.so2v_pending_role_swap
             and datetime.datetime.now(tz=datetime.UTC) > self.auto_cq_time
             and not self.tx_arbiter.busy()
         ):
@@ -4066,19 +4153,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.swap_entry_contents()
         cat = self.rig_control.cat
-        new_run_vfo = cat.client.get_trx("vfo", 0)
-        if new_run_vfo.isnumeric() and new_run_vfo != self.cq_freq:
-            # Ctrl+Q and the bandmap's CQ marker follow the run frequency.
-            if self.bandmap_window:
-                self.bandmap_window.msg_from_main(
-                    {
-                        "cmd": "MARKDX",
-                        "dx": "CQ",
-                        "freq": float(int(new_run_vfo) / 1000),
-                        "comment": f"CQ {cat.client.get_trx('mode', 0)} MARKED",
-                    }
-                )
-            self.cq_freq = new_run_vfo
+        new_run_vfo = cat.client.get_trx("vfo", self.so2v_run_trx)
+        if new_run_vfo.isnumeric():
+            self.so2v_mark_cq(new_run_vfo)
         vfo = str(self.rig_control.vfoa or "")
         if vfo.isnumeric():
             self.sandpfreq = int(vfo)
@@ -4097,8 +4174,8 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         logger.info(
             "SO2V: radio configs swapped, run now %s, S&P now %s",
-            cat.client.get_trx("vfo", 0),
-            cat.client.get_trx("vfo", 1),
+            cat.client.get_trx("vfo", self.so2v_run_trx),
+            cat.client.get_trx("vfo", 1 - self.so2v_run_trx),
         )
 
     def swap_entry_contents(self) -> None:
@@ -4149,17 +4226,18 @@ class MainWindow(QtWidgets.QMainWindow):
     def so2v_send_auto_cq(self) -> None:
         """Send the run radio's F1 CQ, from whichever row has focus."""
         run_vfo = None
+        run_trx = self.so2v_run_trx
         cat = getattr(self.rig_control, "cat", None)
         if cat is not None and hasattr(cat, "client"):
-            run_vfo = cat.client.get_trx("vfo", 0)
-        if self.active_entry_row == 0:
+            run_vfo = cat.client.get_trx("vfo", run_trx)
+        if self.active_entry_row == run_trx:
             self.so2v_send_kind = "cq"
             try:
                 self.process_function_key(self.F1)
             finally:
                 self.so2v_send_kind = "manual"
         else:
-            run_mode = cat.client.get_trx("mode", 0) if cat is not None else ""
+            run_mode = cat.client.get_trx("mode", run_trx) if cat is not None else ""
             if run_mode not in ("CW", "CWR", "CW-U", "CW-L"):
                 # The arbiter routes CW only; a phone CQ would key the S&P radio.
                 logger.info("SO2V: auto-CQ from the S&P row needs the run radio in CW")
@@ -4170,22 +4248,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 text = text.replace(tag, "")
             if not text.strip():
                 return
-            self.bind_entry_row(0, visual=False)  # {HISCALL} etc. from the run row
+            active = self.active_entry_row
+            self.bind_entry_row(run_trx, visual=False)  # {HISCALL} etc. from the run row
             try:
                 processed = self.process_macro(text)
             finally:
-                self.bind_entry_row(1, visual=False)
+                self.bind_entry_row(active, visual=False)
             if processed.strip():
-                self.tx_arbiter.send(0, processed + " ", "cq")
-        if run_vfo and run_vfo.isnumeric() and self.bandmap_window and run_vfo != self.cq_freq:
-            cmd = {
-                "cmd": "MARKDX",
-                "dx": "CQ",
-                "freq": float(int(run_vfo) / 1000),
-                "comment": f"CQ {self.current_mode} MARKED",
-            }
-            self.bandmap_window.msg_from_main(cmd)
-            self.cq_freq = run_vfo
+                self.tx_arbiter.send(run_trx, processed + " ", "cq")
+        if run_vfo and run_vfo.isnumeric():
+            self.so2v_mark_cq(run_vfo)
 
     def run_macro_text(self, fkey: str, run_mode: str = "CW") -> str:
         """The run-mode macro for an F key, from the macro file for the run
@@ -4229,18 +4301,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.so2v_pending_swap is None:
             self.swap_radio()
         if self.active_entry_row != row:
-            # Deferred until TX ends: keep typing in the active row.
+            # Deferred until TX ends: keep typing in the active row, in the
+            # field you were in.
             if self.inputs_dict and not any(w.hasFocus() for w in self.inputs_dict):
-                self.callsign.setFocus()
+                last = self.so2v_last_focus
+                (last if last in self.inputs_dict else self.callsign).setFocus()
         return True
 
     def swap_radio(self) -> None:
-        """Swap between the Run (trx 0) and S&P (trx 1) radios.
-
-        Everything goes through Run/S&P so the buttons, macros, ESM and the
-        trx can never disagree; run_sp_buttons_clicked does the actual swap.
-        Pressed again while a swap is waiting for TX to end, it cancels it.
-        """
+        """\\ or a click on the other row: work the other radio. Roles stay
+        with their radios. Waits for TX to go idle; pressed again while
+        waiting, it cancels."""
         if not self.so2v_active():
             logger.debug("swap_radio ignored: TCI SO2V not enabled")
             return
@@ -4250,7 +4321,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.so2v_focus_role = None
             logger.debug("SO2V: pending swap cancelled")
             return
-        self.set_running(not self.pref.get("run_state", False))
+        target = 1 - self.tci_active_trx
+        if self.so2v_tx_in_progress():
+            self.so2v_defer(target)
+            return
+        self.so2v_switch_to(target)
 
     def swap_tci_radio(self, new_trx: int) -> None:
         """Make the other radio and its entry row active."""
@@ -4495,10 +4570,13 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         so2v = self.so2v_active()
         states = indicator_states(
-            bool(self.pref.get("tci_audio_stereo", False)), self.active_entry_row
+            bool(self.pref.get("tci_audio_stereo", False)),
+            self.active_entry_row,
+            self.so2v_run_trx,
         )
-        for indicator, (shape, active) in zip(self.radio_indicators, states):
+        for trx, (indicator, (shape, active)) in enumerate(zip(self.radio_indicators, states)):
             indicator.setVisible(so2v)
+            indicator.set_role("RUN" if trx == self.so2v_run_trx else "S&P")
             indicator.set_state(shape, active)
 
     def update_entry_row_visuals(self) -> None:
@@ -4521,6 +4599,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def configure_so2v(self) -> None:
         """(Re)start SO2V after the radio connection is (re)built."""
         self.so2v_pending_swap = None
+        self.so2v_pending_role_swap = False
         self.so2v_deferred = []
         self.tx_arbiter = None
         if not self.so2v_active():
@@ -4539,6 +4618,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tx_arbiter.init_tx(self.tci_active_trx)
         self.bind_entry_row(self.tci_active_trx)
         self.apply_so2v_audio()
+        self.so2v_sync_role_state()
 
     def apply_preferences(self) -> None:
         """
@@ -4651,8 +4731,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         elif self.pref.get("usetci", False) is True:
             if self.pref.get("tci_so2v", False):
-                # Run/S&P decides the radio: trx 0 runs, trx 1 searches.
-                self.tci_active_trx = 0 if self.pref.get("run_state", False) else 1
+                # Either radio can be Run; you start on the radio whose role
+                # matches the saved Run/S&P state.
+                self.so2v_run_trx = 1 if int(self.pref.get("so2v_run_trx", 0)) == 1 else 0
+                self.tci_active_trx = self.so2v_role_trx(
+                    bool(self.pref.get("run_state", False))
+                )
             else:
                 self.tci_active_trx = int(self.pref.get("tci_trx", 0))
             self.radio_buffers = {}
@@ -5064,7 +5148,7 @@ class MainWindow(QtWidgets.QMainWindow):
         None
         """
         if self.auto_cq is True and not (
-            self.so2v_active() and self.active_entry_row == 1
+            self.so2v_active() and self.active_entry_row != self.so2v_run_trx
         ):
             self.stop_cw()
             self.voice_process.stop_voice()

@@ -104,7 +104,8 @@ class VfoWindow(QDockWidget):
         """The trx the knob should drive: with SO2V on, the one matching
         Run/S&P; otherwise the configured one."""
         if self.pref.get("tci_so2v", False):
-            return 0 if self.pref.get("run_state", False) else 1
+            run_trx = 1 if int(self.pref.get("so2v_run_trx", 0)) == 1 else 0
+            return run_trx if self.pref.get("run_state", False) else 1 - run_trx
         return int(self.pref.get("tci_trx", 0))
 
     def discover_device(self) -> str | None:
