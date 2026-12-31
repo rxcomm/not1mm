@@ -60,17 +60,17 @@ def NO_ACTION(self) -> None:  # pylint: disable=unused-argument
 
 
 def TOGGLE_RUN(self) -> None:
-    """Toggle between RUN and S&P"""
+    """Toggle between RUN and S&P (SO2V: the two radios trade roles)"""
     self.set_running(not self.pref["run_state"])
 
 
 def SWAP_RADIO(self) -> None:
-    """Swap Run (TCI TRX 0) and S&P (TCI TRX 1) radios"""
+    """Work the other radio (SO2V); roles stay with their radios"""
     self.swap_radio()
 
 
 def SWAP_RADIO_CONFIG(self) -> None:
-    """Trade frequency, mode and filter between the Run and S&P radios"""
+    """Trade frequency, mode and filter between the two radios"""
     self.swap_radio_config()
 
 
@@ -139,10 +139,11 @@ def JUMP_TO_CQ(self) -> None:
     if self.cq_freq and self.so2v_active():
         # Swap to the run radio first, or the S&P radio is what gets moved.
         # The run radio's half-entered QSO is kept.
+        run_trx = self.so2v_role_trx(True)
         if self.so2v_tx_in_progress():
-            self.so2v_defer(True, lambda: JUMP_TO_CQ(self))
+            self.so2v_defer(run_trx, lambda: JUMP_TO_CQ(self))
             return
-        self.set_running(True)
+        self.so2v_switch_to(run_trx)
         self.radio_state["vfoa"] = self.cq_freq
         if self.rig_control:
             self.rig_control.set_vfo(self.cq_freq)

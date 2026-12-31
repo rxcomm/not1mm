@@ -96,3 +96,35 @@ def test_indicator_receives_clicks(indicator):
     from PyQt6.QtCore import Qt
 
     assert not indicator.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+
+# ---- symmetric roles: either radio can be Run ----
+
+
+@pytest.mark.parametrize(
+    "stereo, active_row, run_row, expected",
+    [
+        (True, 0, 1, [(LOWER, True), (UPPER, False)]),
+        (True, 1, 1, [(LOWER, False), (UPPER, True)]),
+        (False, 0, 1, [(FULL, True), (None, False)]),
+        (False, 1, 1, [(None, False), (FULL, True)]),
+    ],
+)
+def test_indicator_states_run_on_radio_2(stereo, active_row, run_row, expected):
+    """Stereo: the Run radio (left ear) shows the upper half wherever it is."""
+    assert indicator_states(stereo, active_row, run_row) == expected
+
+
+def test_role_tag_painted_above_circle_even_when_muted(indicator):
+    indicator.set_role("S&P")
+    indicator.set_state(None, False)
+    image = indicator.grab().toImage()
+    top = int(indicator.circle_rect().top())
+    background = QColor(image.pixel(0, 0)).name()
+    inked = {
+        QColor(image.pixel(x, y)).name()
+        for x in range(image.width())
+        for y in range(max(top - 2, 1))
+    }
+    assert inked - {background}, "role text drawn above the circle"
+    assert "S&P" in indicator.accessibleName()

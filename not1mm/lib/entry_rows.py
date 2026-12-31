@@ -36,16 +36,16 @@ ENTRY_ROW_LAYOUT = "horizontalLayout"
 FULL, UPPER, LOWER = "full", "upper", "lower"
 
 
-def indicator_states(stereo: bool, active_row: int) -> list:
-    """(shape, active) for the run row's and the S&P row's indicator.
+def indicator_states(stereo: bool, active_row: int, run_row: int = 0) -> list:
+    """(shape, active) for row 0's and row 1's indicator.
 
     Mono: the radio you are on is in both ears -- a full circle on its row,
-    nothing on the muted one. Stereo: run left, S&P right -- the run row
-    shows the upper half, the S&P row the lower half. Green marks the radio
-    you are on, gray the other.
+    nothing on the muted one. Stereo: Run left, S&P right -- the Run radio's
+    row shows the upper half, the S&P radio's row the lower half, whichever
+    row that is. Green marks the radio you are on, gray the other.
     """
     if stereo:
-        return [(UPPER, active_row == 0), (LOWER, active_row == 1)]
+        return [(UPPER if row == run_row else LOWER, row == active_row) for row in (0, 1)]
     return [(FULL, True) if row == active_row else (None, False) for row in (0, 1)]
 
 
@@ -58,6 +58,7 @@ class RadioIndicator(QtWidgets.QWidget):
         self.line_edit = line_edit
         self.shape = None
         self.active = False
+        self.role = ""
         self.active_color = QColor("#a6e3a1")
         self.inactive_color = QColor("#313244")
         self.inactive_edge = QColor("#45475a")
@@ -71,11 +72,17 @@ class RadioIndicator(QtWidgets.QWidget):
         self.inactive_edge = QColor(inactive_edge)
         self.update()
 
+    def set_role(self, role: str) -> None:
+        """RUN or S&P, drawn above the circle, level with the field labels."""
+        if role != self.role:
+            self.role = role
+            self.update()
+
     def set_state(self, shape, active: bool) -> None:
         self.shape = shape
         self.active = bool(active)
         self.setAccessibleName(
-            f"radio {'active' if active else 'inactive'}, audio "
+            f"{self.role} radio {'active' if active else 'inactive'}, audio "
             f"{ {FULL: 'both ears', UPPER: 'left', LOWER: 'right'}.get(shape, 'muted') }"
         )
         self.update()
@@ -89,11 +96,22 @@ class RadioIndicator(QtWidgets.QWidget):
         return QRectF((self.width() - d) / 2, centre.y() - d / 2, d, d)
 
     def paintEvent(self, _event) -> None:
-        if not self.shape:
-            return
-        rect = self.circle_rect()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.circle_rect()
+        if self.role:
+            font = painter.font()
+            font.setPointSizeF(max(6.0, font.pointSizeF() * 0.75))
+            font.setBold(True)
+            painter.setFont(font)
+            # Text colour, readable in both themes; the circle shows which
+            # radio is active.
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            label = QRectF(0, 0, self.width(), max(rect.top() - 2, 0))
+            painter.drawText(label, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom), self.role)
+        if not self.shape:
+            painter.end()
+            return
         if self.active:
             painter.setBrush(self.active_color)
             painter.setPen(Qt.PenStyle.NoPen)
